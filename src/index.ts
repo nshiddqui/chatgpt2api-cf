@@ -20,12 +20,8 @@ import { getModelCatalog } from './catalog';
 import {
   pipeOpenAIStream,
   aggregateNonStreamWithSignals,
-  StreamProcessor,
-  TURN_METADATA_GRACE_MS,
-  READ_TIMEOUT,
   type UpstreamTurnSignals,
 } from './stream';
-import { createParser } from 'eventsource-parser';
 import {
   collectImageRefs,
   isUsableImagePart,
@@ -80,7 +76,7 @@ export function looksLikeRefusal(text: string): boolean {
  * True when the request demands a tool call: tool_choice "required" or a named
  * function. The upstream DTO has no native knob, so this only strengthens the
  * compiled protocol wording — these are strong hints, not guarantees, which is
- * exactly why a plain-text reply under them is retried below.
+ * a plain-text reply can still violate the requested contract.
  */
 export function requiresToolCall(req: ChatCompletionRequest): boolean {
   const choice = req?.tool_choice;
@@ -569,8 +565,7 @@ export function legacyFunctionsParamError(req: unknown): ParamError | null {
  * An unsatisfiable choice is the caller's bug. The upstream has no native
  * tool-choice knob, so "call the tool X" is compiled into protocol wording:
  * naming a function the request never declared produces an instruction the
- * model can never satisfy, so every reply is judged a contract violation and
- * the turn burns four upstream retries before degrading to a plain-text 200.
+ * model can never satisfy.
  * Rejecting up front is both cheaper and honest.
  */
 export function toolChoiceError(req: ChatCompletionRequest): string | null {
@@ -646,8 +641,7 @@ export function violatesToolContract(
   // An empty reply is not an answer. Upstream closes the turn with no text
   // when its own web search comes back with zero results, and the caller
   // cannot tell that apart from a deliberate empty answer — an agent loop
-  // simply ends with no output and no error. Retrying on a fresh device is
-  // the only recovery; the retry budget stays bounded as before.
+  // simply ends with no output and no error. Mark the violation without retrying.
   if (content.trim() === '') return true;
   if (looksLikeRefusal(content)) return true;
   if (usedWebSearch && mustAnswerFromToolResult(req)) return true;
@@ -750,16 +744,6 @@ export const OBSERVABILITY_HEADERS = [
   'x-model-degraded',
 ];
 
-interface RetryArgs {
-  model: string;
-  prompt: string;
-  imageRefs: ReturnType<typeof collectImageRefs>;
-  req: ChatCompletionRequest;
-  client: UpstreamClient;
-  dm: DeviceManager;
-  signal?: AbortSignal;
-}
-
 interface StreamRetryCtx {
   env: Env;
   prompt: string;
@@ -798,502 +782,15 @@ async function emitSSE(
   }
 }
 
-/**
- * Outcome of streaming one upstream attempt.
- *
- * `committed` means chunks have already gone to the client, so the attempt can
- * no longer be retried. When false, `chunks` holds everything produced so far
- * (nothing was emitted) and the caller may still retry on a fresh device.
- */
-interface AttemptOutcome {
-  chunks: import('./types').ChatCompletionChunk[];
-  sp: StreamProcessor;
-  aborted: boolean;
-  committed: boolean;
-}
-
-/**
- * Streams one upstream attempt with a BOUNDED decision window.
- *
- * Why not buffer everything (the previous behavior): for any client that sends
- * `tools` — which is most of them — the whole reply was held until the socket
- * closed, so the first byte arrived seconds late and every content frame then
- * landed in one burst. The typing effect was destroyed even for plain prose
- * that could never have been a tool call.
- *
- * A refusal ("I'm unable to access the weather tool") is legible in its opening
- * sentence, and the tool-call detector already decides "this cannot be tool-call
- * JSON" from the first character. So the window is tiny:
- *
- *  - tool_calls deltas appear (detector resolved the JSON) → commit immediately
- *  - plain prose of >= TOOL_REFUSAL_DECISION_CHARS that is not a refusal, when
- *    the request does NOT mandate a tool call → commit immediately
- *  - otherwise hold: a refusal (retryable), a mandated-choice reply whose
- *    compliance is still unknown, or (holdOnWebSearch) a reply that ran its own
- *    web search instead of using the supplied tool result — upstream searches
- *    before writing any text, so this is known before the commit window
- *
- * Holding is bounded by the reply itself (refusals and tool-call JSON are
- * short); once committed, every later chunk streams straight through.
- */
-async function streamAttempt(
-  resp: Response,
-  writer: SSEWriter,
-  sp: StreamProcessor,
-  commitOnPlainText: boolean,
-  holdOnWebSearch: boolean,
-  signal?: AbortSignal
-): Promise<AttemptOutcome> {
-  const pending: import('./types').ChatCompletionChunk[] = [];
-  let committed = false;
-  let aborted = false;
-  let sawToolCalls = false;
-  /** When the first chunk that has not been sent yet appeared. */
-  let firstUnsentAt = 0;
-
-  const parser = createParser({
-    onEvent: (event) => {
-      if (event.data === '[DONE]') return;
-      try {
-        const parsed = JSON.parse(event.data);
-        for (const c of sp.processEvent(parsed)) {
-          if (c.choices?.[0]?.delta?.tool_calls) sawToolCalls = true;
-          pending.push(c);
-        }
-      } catch {
-        // Ignore non-JSON frames
-      }
-    },
-  });
-
-  const drainPending = async (): Promise<void> => {
-    while (pending.length > 0) {
-      if (signal?.aborted) return;
-      await emitSSE(writer, pending.shift()!);
-    }
-    firstUnsentAt = 0;
-  };
-
-  if (resp.body) {
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    const onAbort = () => {
-      aborted = true;
-      try {
-        reader.cancel();
-      } catch {}
-    };
-    if (signal) {
-      if (signal.aborted) {
-        aborted = true;
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
-    try {
-      let graceDeadline = 0;
-      let tailTimedOut = false;
-      while (!aborted) {
-        let done = false;
-        if (graceDeadline > 0) {
-          const remaining = graceDeadline - Date.now();
-          if (remaining <= 0) {
-            tailTimedOut = true;
-            break;
-          }
-          const timeout = Promise.withResolvers<typeof READ_TIMEOUT>();
-          const tid = setTimeout(() => timeout.resolve(READ_TIMEOUT), remaining);
-          const raced = await Promise.race([reader.read(), timeout.promise]);
-          clearTimeout(tid);
-          if (raced === READ_TIMEOUT) {
-            tailTimedOut = true;
-            break;
-          }
-          done = raced.done;
-          if (!done && raced.value) {
-            parser.feed(decoder.decode(raced.value, { stream: true }));
-          }
-        } else {
-          const { done: d, value } = await reader.read();
-          done = d;
-          if (!done && value) {
-            parser.feed(decoder.decode(value, { stream: true }));
-          }
-        }
-
-        // Commit as soon as the attempt is provably not a retry candidate.
-        if (!committed) {
-          if (pending.length > 0 && firstUnsentAt === 0) {
-            firstUnsentAt = Date.now();
-          }
-          if (sawToolCalls) {
-            // The detector resolved the reply as tool-call JSON.
-            committed = true;
-          } else if (
-            commitOnPlainText &&
-            !looksLikeRefusal(sp.lastFullText) &&
-            !(holdOnWebSearch && sp.usedWebSearch)
-          ) {
-            // Refusal text must stay held so it can be retried on a fresh
-            // device; any other prose is a legitimate answer. Commit once the
-            // byte or time trigger fires so the typing effect starts early.
-            const byteTrigger = sp.lastFullText.length >= TOOL_REFUSAL_DECISION_CHARS;
-            const timeTrigger =
-              firstUnsentAt > 0 && Date.now() - firstUnsentAt >= TOOL_REFUSAL_DECISION_MS;
-            if (byteTrigger || timeTrigger) {
-              committed = true;
-            }
-          }
-        }
-        if (committed) {
-          await drainPending();
-        }
-
-        if (done) break;
-        // Idle-based window: keep reading until the post-turn metadata frame
-        // lands so streaming turns do not drop model_limits (mirrors
-        // pipeOpenAIStream; see TURN_METADATA_GRACE_MS).
-        if (sp.endedTurn) {
-          if (sp.sawTurnMetadata) {
-            try {
-              await reader.cancel();
-            } catch {}
-            break;
-          }
-          graceDeadline = Date.now() + TURN_METADATA_GRACE_MS;
-        }
-      }
-      if (tailTimedOut) {
-        // A read is still in flight; cancel it before releasing the lock.
-        try {
-          await reader.cancel();
-        } catch {}
-      }
-    } finally {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      reader.releaseLock();
-    }
-  }
-  if (!aborted && typeof (parser as any).reset === 'function') {
-    try {
-      (parser as any).reset({ consume: true });
-    } catch {
-      // ignore
-    }
-  }
-  if (committed) {
-    await drainPending();
-  }
-  return { chunks: pending, sp, aborted, committed };
-}
-
-/**
- * Synthesize a stream from an aggregated completion by feeding its text
- * through a fresh StreamProcessor once. Used to deliver a retryToolTurn
- * result (a non-stream completion) through the streaming code path.
- */
-async function emitAggregatedAsStream(
-  writer: SSEWriter,
-  result: ChatCompletionResponse,
-  model: string,
-  req: ChatCompletionRequest,
-  signals?: UpstreamTurnSignals
-): Promise<void> {
-  const sp = new StreamProcessor(model, req);
-  const text = result.choices?.[0]?.message?.content ?? '';
-  const resultCalls = result.choices?.[0]?.message?.tool_calls ?? [];
-  // A limit-cut reply reports "length"/"stop" while still carrying tool_calls,
-  // so key off the calls themselves instead of the finish reason.
-  if (resultCalls.length > 0) {
-    const wire = JSON.stringify({
-      tool_calls: resultCalls.map((tc) => {
-        // A limit-cut call carries argument text that may not be valid JSON;
-        // embedding it as a string keeps the bytes the model produced.
-        const raw = tc.function?.arguments ?? '';
-        let args: unknown = raw;
-        if (raw.trim() !== '') {
-          try {
-            args = JSON.parse(raw);
-          } catch {
-            args = raw;
-          }
-        }
-        return { name: tc.function?.name, arguments: args };
-      }),
-    });
-    const synth = {
-      type: 'message_stream',
-      message: {
-        id: 'synth-retry',
-        author: { role: 'assistant' },
-        status: 'in_progress',
-        metadata: { message_type: 'next' },
-        content: { content_type: 'text', parts: [wire] },
-      },
-    };
-    for (const chunk of sp.processEvent(synth)) {
-      await emitSSE(writer, chunk);
-    }
-  } else if (text) {
-    const synth = {
-      type: 'message_stream',
-      message: {
-        id: 'synth-retry',
-        author: { role: 'assistant' },
-        status: 'in_progress',
-        metadata: { message_type: 'next' },
-        content: { content_type: 'text', parts: [text] },
-      },
-    };
-    for (const chunk of sp.processEvent(synth)) {
-      await emitSSE(writer, chunk);
-    }
-  }
-  // The aggregated result was already truncated by its own limiter, so the
-  // fresh processor re-scanning the pre-cut text cannot see that the cap
-  // fired — its flush would degrade finish_reason "length" to "stop".
-  if (result.choices?.[0]?.finish_reason === 'length') {
-    sp.sampling.latchFinish('length');
-  }
-  for (const chunk of sp.flush()) {
-    await emitSSE(writer, chunk);
-  }
-  await emitStreamMeta(writer, signals ?? sp.signals());
-  await emitSSE(writer, '[DONE]');
-}
-
-/**
- * pipeOpenAIStreamRetrying is the streaming counterpart to the non-stream
- * retryToolTurn path: when tool calling is active and the upstream model
- * replies with a refusal text instead of a tool call, retry the turn on
- * fresh devices up to 3 attempts.
- *
- * Streaming-vs-buffering: retrying is only possible while NOTHING has been
- * emitted. The decision window is deliberately tiny (see streamAttempt): a
- * tool call commits on the first tool_calls delta, and plain prose commits as
- * soon as enough non-refusal text exists — so a normal answer streams
- * incrementally from ~200 characters in, instead of arriving in one burst
- * after the socket closes. Only a genuine refusal (or a mandated tool_choice
- * whose compliance is still unknown) is ever held back.
- *
- * hasTools=false: no ambiguity to resolve; falls through to pipeOpenAIStream.
- */
-async function pipeOpenAIStreamRetrying(
-  resp: Response,
-  writer: SSEWriter,
-  model: string,
-  req: ChatCompletionRequest,
-  signal: AbortSignal | undefined,
-  ctx: StreamRetryCtx
-): Promise<void> {
-  const handleSignals = async (signals: UpstreamTurnSignals, targetDeviceId: string) => {
-    if (signals.modelDegraded && targetDeviceId) {
-      await ctx.dm.retireDevice(ctx.env, targetDeviceId).catch(() => {});
+/** One generation per request; never retry refusals or restricted models. */
+async function pipeOpenAIStreamRetrying(resp: Response, writer: SSEWriter, model: string, req: ChatCompletionRequest, signal: AbortSignal | undefined, ctx: StreamRetryCtx): Promise<void> {
+  await pipeOpenAIStream(resp, writer, model, req, signal, async (signals) => {
+    if ((signals.modelDegraded || signals.modelLimitReached) && ctx.deviceId) {
+      await ctx.dm.retireDevice(ctx.env, ctx.deviceId);
+      await emitSSE(writer, JSON.stringify({ error: { type: 'rate_limit_error', code: 'provider_limit', message: 'Provider model limit or downgrade detected; generation stopped' } }));
     }
     await emitStreamMeta(writer, signals);
-  };
-
-  if (!ctx.hasTools) {
-    await pipeOpenAIStream(resp, writer, model, req, signal, (signals) =>
-      handleSignals(signals, ctx.deviceId)
-    );
-    return;
-  }
-
-  // Under a mandatory tool_choice the contract is only satisfiable by a tool
-  // call, so a plain answer must not be committed early if it is still a
-  // candidate for retry. Under "auto" a non-refusal plain answer is always
-  // acceptable, so prose commits as soon as the decision window is filled.
-  const commitOnPlainText = !requiresToolCall(req);
-  const holdOnWebSearch = mustAnswerFromToolResult(req);
-
-  const MAX_STREAM_ATTEMPTS = 3;
-  let currentResp: Response = resp;
-
-  for (let attempt = 0; attempt < MAX_STREAM_ATTEMPTS; attempt++) {
-    const sp = new StreamProcessor(model, req);
-    const outcome = await streamAttempt(currentResp, writer, sp, commitOnPlainText, holdOnWebSearch, signal);
-    if (outcome.aborted) return;
-
-    if (outcome.committed) {
-      // Already mid-stream on the client: finish this attempt.
-      for (const chunk of outcome.chunks) {
-        await emitSSE(writer, chunk);
-      }
-      for (const chunk of sp.flush()) {
-        await emitSSE(writer, chunk);
-      }
-      await handleSignals(sp.signals(), ctx.deviceId);
-      await emitSSE(writer, '[DONE]');
-      return;
-    }
-
-    const chunks = outcome.chunks;
-    const sawToolCalls = chunks.some((c) => c.choices?.[0]?.delta?.tool_calls);
-    // Same contract as the non-stream path: a refusal, or any tool-less reply
-    // under a mandatory tool_choice, warrants a retry on a fresh device.
-    const bufferedCompletion: ChatCompletionResponse = {
-      id: sp.messageId,
-      object: 'chat.completion',
-      created: sp.created,
-      model,
-      choices: [
-        {
-          index: 0,
-          message: {
-            role: 'assistant',
-            content: sawToolCalls ? null : sp.lastFullText,
-            tool_calls: sawToolCalls
-              ? chunks
-                  .flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? [])
-                  .map((tc) => ({
-                    id: tc.id ?? '',
-                    type: 'function' as const,
-                    function: {
-                      name: tc.function?.name ?? '',
-                      arguments: tc.function?.arguments ?? '',
-                    },
-                  }))
-              : undefined,
-          },
-          finish_reason: sawToolCalls ? 'tool_calls' : sp.toolCallFinishReason(),
-        },
-      ],
-      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-    };
-    const primarySignals = sp.signals();
-    const contractViolated = violatesToolContract(req, bufferedCompletion, sp.usedWebSearch);
-
-    if (
-      contractViolated &&
-      !isLimitCutCarrier(sp.sampling.limitFinish(), sp.lastFullText) &&
-      attempt < MAX_STREAM_ATTEMPTS - 1
-    ) {
-      if (primarySignals.modelDegraded && ctx.deviceId) {
-        await ctx.dm.retireDevice(ctx.env, ctx.deviceId).catch(() => {});
-      }
-      try {
-        await currentResp.body?.cancel();
-      } catch {}
-      const retryResp = await retryToolTurn(ctx.env, {
-        model,
-        prompt: ctx.prompt,
-        imageRefs: ctx.imageRefs,
-        req,
-        client: ctx.client,
-        dm: ctx.dm,
-        signal,
-      });
-      if (retryResp) {
-        if (!violatesToolContract(req, retryResp.result, retryResp.usedWebSearch)) {
-          // Got a usable answer — stream it out as a synthesized attempt and
-          // finish, preserving the streaming contract.
-          await emitAggregatedAsStream(writer, retryResp.result, model, req, {
-            usedWebSearch: retryResp.usedWebSearch,
-            upstreamModel: retryResp.upstreamModel,
-            sourcesCount: retryResp.sourcesCount,
-            modelLimitReached: retryResp.modelLimitReached,
-            modelDegraded: retryResp.modelDegraded,
-          });
-          return;
-        }
-      }
-      // Still violating (or retry failed): fall through and emit the attempt we
-      // already held — the client gets a proper reply instead of silence.
-      // This mirrors the non-stream branch which keeps lastResult.
-    }
-
-    // Committed to this attempt: stream what was held, then the tail.
-    for (const chunk of chunks) {
-      await emitSSE(writer, chunk);
-    }
-    for (const chunk of sp.flush()) {
-      await emitSSE(writer, chunk);
-    }
-    await handleSignals(primarySignals, ctx.deviceId);
-    await emitSSE(writer, '[DONE]');
-    return;
-  }
-}
-
-/**
- * Re-runs a tool turn on fresh devices (up to 4 attempts). Returns the first
- * result that satisfies the tool contract (a tool call, or a non-refusal plain
- * answer when no tool_choice was mandatory), or the last result if every
- * attempt violated it. Turn observability signals travel with the result so
- * callers can report headers and retire silently downgraded devices.
- */
-async function retryToolTurn(
-  env: Env,
-  args: RetryArgs
-): Promise<({ result: ChatCompletionResponse; deviceId: string } & UpstreamTurnSignals) | null> {
-  const { model, prompt, imageRefs, req, client, dm, signal } = args;
-  let lastResult: ({ result: ChatCompletionResponse; deviceId: string } & UpstreamTurnSignals) | null = null;
-  for (let i = 0; i < 4; i++) {
-    let deviceId = '';
-    try {
-      const device = await dm.getHealthyDevice(env, client);
-      deviceId = device.id;
-      let messageContent: Record<string, any> | undefined;
-      let mimeTypes: string[] | undefined;
-      if (imageRefs.length > 0) {
-        const resolved: ResolvedImage[] = [];
-        const mimeSet = new Set<string>();
-        for (const ref of imageRefs) {
-          const img = await resolveImage(ref, (u, init) => fetch(u, { ...init, signal }));
-          const sniffed = sniffImageMime(img.bytes);
-          const mimeType = sniffed !== 'application/octet-stream' ? sniffed : img.mimeType;
-          const { fileId } = await uploadImage({
-            client,
-            deviceId: device.id,
-            imageBytes: img.bytes,
-            mimeType,
-            fileName: `image.${defaultExtensionForMime(mimeType)}`,
-            signal,
-          });
-          mimeSet.add(mimeType);
-          resolved.push({ fileId, sizeBytes: img.bytes.byteLength, width: img.width, height: img.height, mimeType });
-        }
-        messageContent = buildMultimodalContent(
-          lastUserMessageText(req.messages),
-          resolved
-        );
-        mimeTypes = [...mimeSet];
-      }
-      const anonBody = buildAnonRequestBodyWithTools(req as any, {
-        prompt,
-        messageContent,
-        attachmentMimeTypes: mimeTypes,
-      });
-      const conduitToken = await client.prepare(device.id, device.sentinelToken!, anonBody, signal);
-      const resp = await client.conversation(device.id, device.sentinelToken!, conduitToken, anonBody, signal);
-      const attempt = await aggregateNonStreamWithSignals(resp, model, req);
-      if (attempt.modelDegraded) {
-        await dm.retireDevice(env, device.id).catch(() => {});
-      }
-      lastResult = { ...attempt, deviceId: device.id };
-      // A cap-truncated carrier cannot improve on retry: stop the storm here.
-      if (
-        isLimitCutCarrier(
-          attempt.result.choices?.[0]?.finish_reason,
-          attempt.result.choices?.[0]?.message?.content ?? ''
-        )
-      ) {
-        return lastResult;
-      }
-      // Accept when the tool contract is satisfied: a tool call, or (absent a
-      // mandatory tool_choice) any non-refusal plain answer.
-      if (!violatesToolContract(req, attempt.result, attempt.usedWebSearch)) {
-        return lastResult;
-      }
-    } catch (err) {
-      if (deviceId && err instanceof StatusError && (err.status === 429 || err.status === 403 || err.status === 401)) {
-        await dm.reportCooldown(env, deviceId, err).catch(() => {});
-      }
-      // keep trying
-    }
-  }
-  return lastResult;
+  });
 }
 
 /**
@@ -1310,18 +807,14 @@ export function createApp(options?: AppOptions) {
   // Bearer token authentication middleware for API routes
   app.use('/v1/*', async (c, next) => {
     const apiKeys = c.env?.API_KEYS?.trim();
-    if (!apiKeys) {
-      return next();
-    }
+    if (!apiKeys) return c.json({ error: { message: 'Gateway authentication is not configured', code: 'gateway_disabled' } }, 503);
 
     const allowed = apiKeys
       .split(',')
       .map((k) => k.trim())
       .filter(Boolean);
 
-    if (allowed.length === 0) {
-      return next();
-    }
+    if (allowed.length === 0) return c.json({ error: { message: 'Gateway authentication is not configured', code: 'gateway_disabled' } }, 503);
 
     const authHeader = c.req.header('Authorization') || c.req.header('authorization');
     const xApiKey = c.req.header('x-api-key') || c.req.header('X-Api-Key');
@@ -1359,55 +852,27 @@ export function createApp(options?: AppOptions) {
       );
     }
 
+    if (c.env.UPSTREAM_AUTHORIZED !== 'true' || c.env.ZERO_EXTERNAL_AI_SPEND !== 'true') return c.json({ error: { message: 'Experimental upstream disabled pending authorization and free-use verification', code: 'upstream_disabled' } }, 503);
+    if (!c.env.CHATGPT_KV || !c.env.DEVICE_ID?.trim()) return c.json({ error: { message: 'Stable identity and persistent state are required', code: 'gateway_disabled' } }, 503);
     return next();
   });
 
   // Global error handler: converts exceptions into OpenAI-formatted JSON
   app.onError((err, c) => {
     const { status, error } = openAIErrorBody(err);
+    if (err instanceof StatusError && err.retryAfter !== undefined) c.header('Retry-After', String(Math.ceil(err.retryAfter / 1000)));
     // openAIErrorBody clamps to a concrete HTTP status (400-599); the cast
     // re-narrows the Hono generics that `number` widens.
     return c.json({ error }, status as ContentfulStatusCode);
   });
 
   // Root / Status endpoint
-  app.get('/', async (c) => {
-    const client = options?.client || new UpstreamClient();
-    const models = await getModelCatalog(c.env, client);
-
-    return c.json({
-      status: 'ok',
-      service: 'chatgpt2api-cf',
-      models,
-      docs: 'https://github.com/6Kmfi6HP/chatgpt2api',
-    });
-  });
-
-  // Health check endpoints
-  app.get('/health', async (c) => {
-    const kvBound = Boolean(c.env?.CHATGPT_KV);
-    let kvPool: any = null;
-    if (kvBound) {
-      try {
-        kvPool = await c.env.CHATGPT_KV.get('chatgpt_device_pool', 'json');
-      } catch (err: any) {
-        kvPool = { error: err.message };
-      }
-    }
-    return c.json({
-      status: 'ok',
-      kvBound,
-      hasPool: Boolean(kvPool?.devices),
-      poolDevicesCount: kvPool?.devices?.length || 0,
-      maxDeviceUses: resolveMaxDeviceUses(c.env),
-      deviceUseCounts: Array.isArray(kvPool?.devices)
-        ? kvPool.devices.map((d: any) => d.useCount || 0)
-        : [],
-    });
-  });
+  // Local health checks never contact the provider or expose identity/state.
+  app.get('/', (c) => c.json({ service: 'chatgpt2api-cf', experimental: true }));
+  app.get('/health', (c) => c.json({ status: 'ok', upstreamAuthorized: c.env?.UPSTREAM_AUTHORIZED === 'true' }));
   app.get('/healthz', (c) => c.json({ status: 'ok' }));
 
-  // Model list endpoint: live anonymous catalog, fallback ["auto"]
+  // Model list endpoint: no fabricated availability on upstream failure
   app.get('/v1/models', async (c) => {
     const client = options?.client || new UpstreamClient();
     const models = await getModelCatalog(c.env, client);
@@ -1723,7 +1188,7 @@ export function createApp(options?: AppOptions) {
     // 200. Both roles are forwarded exactly like user frames, which is what the
     // tools-off path has always done.
     // Computed once: req.tools / req.tool_choice are never mutated below,
-    // so the retry loop and downstream uses share this value.
+    // so upstream and downstream handling share this value.
     const hasTools =
       Array.isArray(req.tools) && req.tools.length > 0 && req.tool_choice !== 'none';
     const imageRefs = req.messages.flatMap((m) => collectImageRefs(m.content as any));
@@ -1774,9 +1239,7 @@ export function createApp(options?: AppOptions) {
     const client = options?.client || new UpstreamClient();
     const dm = options?.deviceManager || defaultDeviceManager;
 
-    const MAX_ATTEMPTS = 3;
     let upstreamResp: Response | null = null;
-    let lastError: any = null;
     let selectedDeviceId = '';
     let selectedDeviceUseCount = 0;
     const maxDeviceUses = resolveMaxDeviceUses(c.env);
@@ -1789,169 +1252,144 @@ export function createApp(options?: AppOptions) {
       ? req.search === true
       : req.search !== false && !mustAnswerFromToolResult(req);
     let searchPromptInjected = false;
-    /** Set when the non-stream refusal retry swapped to a fresh device. */
-    let deviceRotated = false;
     const signal = c.req.raw?.signal;
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      if (signal?.aborted) {
-        throw new Error('Request aborted by client');
+    if (signal?.aborted) {
+      throw new Error('Request aborted by client');
+    }
+
+    try {
+      const device = await dm.getHealthyDevice(c.env, client);
+      selectedDeviceId = device.id;
+      selectedDeviceUseCount = device.useCount ?? 1;
+
+      // Attachments use the same stable identity; failures are never retried.
+      // Resolve and upload image attachments (order preserved). All images
+      // ride the last user frame, exactly like the pre-existing behavior.
+      let messageContent: Record<string, any> | undefined;
+      let attachmentMimeTypes: string[] | undefined;
+      if (imageRefs.length > 0) {
+        const resolved: ResolvedImage[] = [];
+        const mimeTypes = new Set<string>();
+        for (const ref of imageRefs) {
+          const img = await resolveImage(ref, (u, init) =>
+            fetch(u, { ...init, signal })
+          );
+          const sniffed = sniffImageMime(img.bytes);
+          const mimeType =
+            sniffed !== 'application/octet-stream' ? sniffed : img.mimeType;
+          const { fileId } = await uploadImage({
+            client,
+            deviceId: device.id,
+            imageBytes: img.bytes,
+            mimeType,
+            fileName: `image.${defaultExtensionForMime(mimeType)}`,
+            signal,
+          });
+          mimeTypes.add(mimeType);
+          resolved.push({ fileId, sizeBytes: img.bytes.byteLength, width: img.width, height: img.height, mimeType });
+        }
+        // The multimodal frame carries only the final user message's text:
+        // the rest of the history is replayed as its own native frames.
+        messageContent = buildMultimodalContent(
+          lastUserMessageText(req.messages),
+          resolved
+        );
+        attachmentMimeTypes = [...mimeTypes];
       }
 
-      try {
-        const device = await dm.getHealthyDevice(c.env, client);
-        selectedDeviceId = device.id;
-        selectedDeviceUseCount = device.useCount ?? 1;
+      // Multi-turn continuity: every OpenAI message (system/user/assistant/
+      // tool) maps to one native upstream frame in a fresh conversation.
+      // The anonymous upstream model treats a pasted transcript prompt as
+      // untrusted external content and disowns it ("I don't have access to
+      // that memory"), but native frames are honored as its own history, so
+      // follow-up turns keep recalling prior context. Tool requests
+      // additionally get the compiled tool-protocol system frame prepended.
+      //
+      // Search defaults are unchanged: ON for plain chat unless
+      // "search": false; OFF for tool requests unless "search": true (the
+      // upstream web tool competes with tool-calling).
+      const injectSearchPrompt = shouldInjectSearchPrompt(req as any, hasTools, searchEnabled);
+      const wireReq = {
+        ...req,
+        model,
+        search: searchEnabled,
+      } as any;
+      const anonBody = buildAnonRequestBodyWithTools(wireReq, {
+        prompt,
+        messageContent,
+        attachmentMimeTypes,
+        injectSearchPrompt,
+      });
 
-        // Image uploads are per-device quota'd upstream, so they happen inside
-        // the retry loop with the same device that runs the conversation. A
-        // 429/403 from the upload path cools this device down and the loop
-        // retries with a fresh one.
-        // (hasTools is computed once before the loop; req is never mutated.)
+      // Degenerate history without a single user message (e.g. system-only):
+      // replay it as the pre-existing single user frame so the upstream
+      // conversation still opens on a user turn.
+      if (
+        !hasTools &&
+        !(anonBody.messages as any[]).some((m) => m?.author?.role === 'user')
+      ) {
+        anonBody.messages = [
+          {
+            author: { role: 'user' },
+            content:
+              messageContent ?? { content_type: 'text', parts: [prompt] },
+          },
+        ];
+      }
 
-        // Resolve and upload image attachments (order preserved). All images
-        // ride the last user frame, exactly like the pre-existing behavior.
-        let messageContent: Record<string, any> | undefined;
-        let attachmentMimeTypes: string[] | undefined;
-        if (imageRefs.length > 0) {
-          const resolved: ResolvedImage[] = [];
-          const mimeTypes = new Set<string>();
-          for (const ref of imageRefs) {
-            const img = await resolveImage(ref, (u, init) =>
-              fetch(u, { ...init, signal })
-            );
-            const sniffed = sniffImageMime(img.bytes);
-            const mimeType =
-              sniffed !== 'application/octet-stream' ? sniffed : img.mimeType;
-            const { fileId } = await uploadImage({
-              client,
-              deviceId: device.id,
-              imageBytes: img.bytes,
-              mimeType,
-              fileName: `image.${defaultExtensionForMime(mimeType)}`,
-              signal,
-            });
-            mimeTypes.add(mimeType);
-            resolved.push({ fileId, sizeBytes: img.bytes.byteLength, width: img.width, height: img.height, mimeType });
-          }
-          // The multimodal frame carries only the final user message's text:
-          // the rest of the history is replayed as its own native frames.
-          messageContent = buildMultimodalContent(
-            lastUserMessageText(req.messages),
-            resolved
-          );
-          attachmentMimeTypes = [...mimeTypes];
-        }
-
-        // Multi-turn continuity: every OpenAI message (system/user/assistant/
-        // tool) maps to one native upstream frame in a fresh conversation.
-        // The anonymous upstream model treats a pasted transcript prompt as
-        // untrusted external content and disowns it ("I don't have access to
-        // that memory"), but native frames are honored as its own history, so
-        // follow-up turns keep recalling prior context. Tool requests
-        // additionally get the compiled tool-protocol system frame prepended.
-        //
-        // Search defaults are unchanged: ON for plain chat unless
-        // "search": false; OFF for tool requests unless "search": true (the
-        // upstream web tool competes with tool-calling).
-        const injectSearchPrompt = shouldInjectSearchPrompt(req as any, hasTools, searchEnabled);
-        const wireReq = {
-          ...req,
-          model,
-          search: searchEnabled,
-        } as any;
-        const anonBody = buildAnonRequestBodyWithTools(wireReq, {
-          prompt,
-          messageContent,
-          attachmentMimeTypes,
-          injectSearchPrompt,
-        });
-
-        // Degenerate history without a single user message (e.g. system-only):
-        // replay it as the pre-existing single user frame so the upstream
-        // conversation still opens on a user turn.
-        if (
-          !hasTools &&
-          !(anonBody.messages as any[]).some((m) => m?.author?.role === 'user')
-        ) {
-          anonBody.messages = [
-            {
-              author: { role: 'user' },
-              content:
-                messageContent ?? { content_type: 'text', parts: [prompt] },
-            },
-          ];
-        }
-
-        searchPromptInjected =
-          shouldInjectSearchPrompt(req as any, hasTools, searchEnabled) &&
-          (anonBody.messages as any[]).some(
-            (m) => m?.author?.role === 'system' && m?.content?.parts?.[0] === SEARCH_SYSTEM_PROMPT
-          );
-
-        const conduitToken = await client.prepare(
-          device.id,
-          device.sentinelToken!,
-          anonBody,
-          signal
+      searchPromptInjected =
+        shouldInjectSearchPrompt(req as any, hasTools, searchEnabled) &&
+        (anonBody.messages as any[]).some(
+          (m) => m?.author?.role === 'system' && m?.content?.parts?.[0] === SEARCH_SYSTEM_PROMPT
         );
-        upstreamResp = await client.conversation(
-          device.id,
-          device.sentinelToken!,
-          conduitToken,
-          anonBody,
-          signal
-        );
-        break;
-      } catch (err: any) {
-        lastError = err;
-        if (err instanceof StatusError && (err.status === 429 || err.status === 403 || err.status === 401)) {
-          if (selectedDeviceId) {
-            await dm.reportCooldown(c.env, selectedDeviceId, err);
-          }
-          continue;
-        }
-        // Client-side image validation failures (undecodable data URLs,
-        // unsupported formats, non-image responses) are the caller's fault:
-        // surface them as 400 instead of 500.
-        const msg: string = err?.message ?? '';
-        if (
-          msg.includes('Unsupported image format') ||
-          msg.includes('Invalid data URL') ||
-          msg.includes('did not return an image') ||
-          msg.includes('Failed to fetch image') ||
-          msg.includes('Cannot parse') ||
-          msg.includes('Empty image payload')
-        ) {
-          err = new StatusError('upload', 400, msg);
-          lastError = err;
-          throw err;
-        }
-        // The anonymous upstream signals an unusable model by answering
-        // prepare with HTTP 200 but no conduit_token. That is not always a
-        // property of the model: under concurrency the same pooled device is
-        // shared by in-flight requests, and a device that just served a
-        // prepare can transiently answer with an empty token even for a valid
-        // model (#75). Treat it as this attempt's failure and rotate to the
-        // next device (LRU) within the existing MAX_ATTEMPTS budget; only
-        // report "model does not exist" when every attempt has failed. A
-        // non-ok status ("error") is a genuine upstream failure and still
-        // surfaces as 500 immediately.
-        if (/empty conduit_token \(status="ok"\)/.test(msg)) {
-          err = new StatusError('prepare', 400, msg);
-          Object.assign(err, { model });
-          lastError = err;
-          if (attempt < MAX_ATTEMPTS - 1) {
-            continue;
-          }
-          throw err;
+
+      const conduitToken = await client.prepare(
+        device.id,
+        device.sentinelToken!,
+        anonBody,
+        signal
+      );
+      upstreamResp = await client.conversation(
+        device.id,
+        device.sentinelToken!,
+        conduitToken,
+        anonBody,
+        signal
+      );
+    } catch (err: any) {
+      if (err instanceof StatusError && (err.status === 429 || err.status === 403 || err.status === 401)) {
+        if (selectedDeviceId) {
+          await dm.reportCooldown(c.env, selectedDeviceId, err);
         }
         throw err;
       }
+      // Client-side image validation failures (undecodable data URLs,
+      // unsupported formats, non-image responses) are the caller's fault:
+      // surface them as 400 instead of 500.
+      const msg: string = err?.message ?? '';
+      if (
+        msg.includes('Unsupported image format') ||
+        msg.includes('Invalid data URL') ||
+        msg.includes('did not return an image') ||
+        msg.includes('Failed to fetch image') ||
+        msg.includes('Cannot parse') ||
+        msg.includes('Empty image payload')
+      ) {
+        err = new StatusError('upload', 400, msg);
+          throw err;
+      }
+      // Empty tokens fail this attempt; never rotate identity.
+      if (/empty conduit_token \(status="ok"\)/.test(msg)) {
+        err = new StatusError('prepare', 400, msg);
+        Object.assign(err, { model });
+          throw err;
+      }
+      throw err;
     }
 
     if (!upstreamResp) {
-      throw lastError || new Error('Failed to communicate with upstream after retries');
+      throw new Error('Upstream request failed; automatic retry disabled');
     }
 
     c.header('x-device-id', selectedDeviceId);
@@ -1987,10 +1425,7 @@ export function createApp(options?: AppOptions) {
       });
     }
 
-    // Transparent refusal retry for non-stream tool requests: anonymous
-    // models sometimes answer "unable to access the tool" instead of calling
-    // it. Give the request one more round on a fresh device when detected.
-    //
+    // Refusals return without additional generation.
     // Commit deadline: generation can outlast a client's read-idle timeout, so
     // once NONSTREAM_COMMIT_DEADLINE_MS elapses without a result we commit a
     // 200 early and stream whitespace heartbeats (legal before a JSON value)
@@ -2014,38 +1449,11 @@ export function createApp(options?: AppOptions) {
     const resultPromise = (async (): Promise<ChatCompletionResponse> => {
       const first = await aggregateNonStreamWithSignals(upstreamResp!, model, req, liveSignals);
       syncSignals(first);
-      let result = first.result;
-      let activeDeviceId = selectedDeviceId;
-      let finalSignals: UpstreamTurnSignals = first;
-      if (
-        hasTools &&
-        violatesToolContract(req, result, first.usedWebSearch) &&
-        !isLimitCutCarrier(
-          first.result.choices?.[0]?.finish_reason,
-          first.result.choices?.[0]?.message?.content ?? ''
-        )
-      ) {
-        if (first.modelDegraded && selectedDeviceId) {
-          await dm.retireDevice(c.env, selectedDeviceId).catch(() => {});
-        }
-        try {
-          await upstreamResp!.body?.cancel();
-        } catch {}
-        const retryResp = await retryToolTurn(c.env, {
-          model, prompt, imageRefs, req, client, dm, signal,
-        });
-        if (retryResp) {
-          result = retryResp.result;
-          activeDeviceId = retryResp.deviceId;
-          finalSignals = retryResp;
-          syncSignals(retryResp);
-          deviceRotated = true;
-        }
+      if ((first.modelDegraded || first.modelLimitReached) && selectedDeviceId) {
+        await dm.retireDevice(c.env, selectedDeviceId);
+        throw new StatusError('conversation', 429, 'Provider model limit or downgrade detected; generation stopped');
       }
-      if (finalSignals.modelDegraded && activeDeviceId) {
-        await dm.retireDevice(c.env, activeDeviceId).catch(() => {});
-      }
-      return result;
+      return first.result;
     })();
 
     const deadlineTimer = Promise.withResolvers<'timeout'>();
@@ -2058,17 +1466,11 @@ export function createApp(options?: AppOptions) {
       clearTimeout(deadlineId);
     }
 
-    // Header must be set before the body commits; the retry runs inside
-    // resultPromise, so the rotation flag and upstream signals are read once
-    // settled (fast path) or as populated so far (slow path).
-    if (deviceRotated) {
-      c.header('x-device-id', 'rotated');
-    }
+    // Read observed signals before committing the response headers.
     c.header('x-upstream-model', liveSignals.upstreamModel || 'unknown');
     c.header('x-used-web-search', String(liveSignals.usedWebSearch));
     c.header('x-search-sources-count', String(liveSignals.sourcesCount));
     c.header('x-model-degraded', String(liveSignals.modelDegraded));
-
     if (deadline.settled) {
       return c.json(deadline.result);
     }

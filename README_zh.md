@@ -1,5 +1,9 @@
 # chatgpt2api-cf
 
+> Mavrilo experimental fork: disabled by default and not live verified.
+> [FORK_STATUS.md](./FORK_STATUS.md) supersedes the inherited instructions below.
+> No unlimited access, signed-in account connectivity, or image generation is established.
+
 <p align="center">
   <b>基于 Cloudflare Workers 的 Serverless OpenAI 兼容聊天接口网关</b><br>
   使用 <a href="https://hono.dev">Hono</a> 框架与 Cloudflare KV 构建，深度逆向自 ChatGPT 官方 Android 匿名免登录协议。

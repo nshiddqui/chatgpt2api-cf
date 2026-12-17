@@ -1,8 +1,11 @@
 {
   "name": "chatgpt2api-cf",
   "type": "module",
+  "packageManager": "pnpm@10.34.10",
   "scripts": {
     "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "typecheck": "tsc --noEmit",
     "deploy": "wrangler deploy --minify",
     "cf-typegen": "wrangler types --env-interface CloudflareBindings",
     "test": "vitest run",

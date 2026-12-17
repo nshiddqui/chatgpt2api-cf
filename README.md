@@ -1,5 +1,11 @@
 # chatgpt2api-cf
 
+> Mavrilo experimental fork: **disabled by default; not deployed or live verified**.
+> Read [FORK_STATUS.md](./FORK_STATUS.md) before using this repository. It supersedes
+> the inherited setup and capability claims below. Identity rotation, automatic
+> retries and public API access have been removed. No unlimited or account-based
+> ChatGPT access is established. Image generation is unsupported.
+
 <p align="center">
   <b>Serverless OpenAI-compatible Chat Completions Gateway on Cloudflare Workers</b><br>
   Powered by <a href="https://hono.dev">Hono</a> & Cloudflare KV, reverse engineered from the anonymous ChatGPT Android API.

@@ -222,9 +222,11 @@ export interface DeviceIdentity {
   sentinelToken?: string;
   sentinelExpiry?: number; // Unix timestamp in seconds
   cooldownUntil?: number; // Unix timestamp in milliseconds
+  blockedStatus?: number;
+  blockedReason?: string;
   failureCount?: number;
   lastUsedAt?: number; // Unix timestamp in milliseconds for round-robin rotation
-  /** Number of upstream requests served by this device; rotated out once limit is reached. */
+  /** Reserved attempts; never automatically reset or used to rotate identities. */
   useCount?: number;
 }
 
@@ -235,8 +237,11 @@ export interface DevicePoolState {
 
 export interface Env {
   CHATGPT_KV: KVNamespace;
-  API_KEYS?: string; // Comma separated allowed api keys (empty = public)
-  DEVICE_POOL_SIZE?: string; // Default "3"
-  /** Max requests a single device serves before automatic eviction & replacement. Default "10". */
+  API_KEYS?: string; // Required gateway secret, not a provider API key
+  UPSTREAM_AUTHORIZED?: string;
+  ZERO_EXTERNAL_AI_SPEND?: string;
+  DEVICE_ID?: string; // Stable operator-configured identity
+  DEVICE_POOL_SIZE?: string; // Legacy setting, ignored
+  /** Conservative local attempt ceiling; reaching it blocks further requests. */
   DEVICE_MAX_USES?: string;
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Hono } from 'hono';
 import {
-  createApp,
+  createApp as createProductionApp,
   toolChoiceError,
   contentPartError,
   toolsParamError,
@@ -13,6 +13,20 @@ import { clearCatalogCache } from './catalog';
 import { UpstreamClient, StatusError } from './client';
 import { DeviceManager } from './device';
 import type { Env, ChatCompletionRequest } from './types';
+
+// Explicit authorization exists only inside these injected-client unit tests.
+// This does not authorize or exercise any live provider connection.
+function createApp(options?: Parameters<typeof createProductionApp>[0]) {
+  const app = createProductionApp(options);
+  const request = app.request.bind(app);
+  app.request = ((input: any, init: RequestInit | undefined, env: any) => {
+    const bindings = Object.assign(env ?? {}, { API_KEYS: 'unit-test-gateway', DEVICE_ID: 'stable-test-device', UPSTREAM_AUTHORIZED: 'true', ZERO_EXTERNAL_AI_SPEND: 'true', ...env });
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    if (bindings.API_KEYS === 'unit-test-gateway' && !headers.has('Authorization') && !headers.has('x-api-key')) headers.set('Authorization', 'Bearer unit-test-gateway');
+    return request(input, { ...init, headers }, bindings);
+  }) as typeof app.request;
+  return app;
+}
 
 class MockKVNamespace {
   public store = new Map<string, string>();
@@ -132,20 +146,19 @@ describe('Hono Application (src/index.ts)', () => {
     app = createApp({ client: mockClient, deviceManager: mockDeviceManager });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as any,
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     };
   });
 
   describe('Root and Health routes', () => {
-    it('GET / returns status, models and docs link', async () => {
+    it('GET / reports local experimental status without contacting the provider', async () => {
       const res = await app.request('/', { method: 'GET' }, mockEnv);
       expect(res.status).toBe(200);
       const data: any = await res.json();
-      expect(data.status).toBe('ok');
       expect(data.service).toBe('chatgpt2api-cf');
-      expect(data.models).toEqual(['gpt-5-5', 'gpt-5-6', 'auto']);
-      expect(data.docs).toBeDefined();
+      expect(data.experimental).toBe(true);
+      expect(mockClient.modelsCalls).toBe(0);
     });
 
     it('GET /health returns { status: "ok" }', async () => {
@@ -180,14 +193,14 @@ describe('Hono Application (src/index.ts)', () => {
       expect(data.data[2].id).toBe('auto');
     });
 
-    it('falls back to ["auto"] when upstream catalog fetch fails', async () => {
+    it('reports failure instead of fabricating a model catalog', async () => {
       mockClient.modelsHandler = async () => {
         throw new Error('upstream down');
       };
       const res = await app.request('/v1/models', { method: 'GET' }, mockEnv);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(500);
       const data: any = await res.json();
-      expect(data.data.map((m: any) => m.id)).toEqual(['auto']);
+      expect(data.error).toBeDefined();
     });
 
     it('serves the catalog from KV cache without hitting upstream twice', async () => {
@@ -255,38 +268,7 @@ describe('Hono Application (src/index.ts)', () => {
       expect(data.error.param).toBe('model');
     });
 
-    it('retries a transient empty conduit_token on another device and answers 200', async () => {
-      // Guards issue #75: a concurrent request sharing a pooled device can get
-      // an empty conduit_token for a valid model. The first attempt must rotate
-      // to the next device within MAX_ATTEMPTS instead of fabricating 400.
-      let calls = 0;
-      mockClient.prepareHandler = async () => {
-        calls += 1;
-        if (calls === 1) {
-          throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
-        }
-        return 'conduit-token-retry';
-      };
-      const res = await postChat(
-        JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] })
-      );
-      expect(res.status).toBe(200);
-      expect(mockClient.prepareCalls).toHaveLength(2);
-      expect(mockClient.prepareCalls[0].deviceId).not.toBe(mockClient.prepareCalls[1].deviceId);
-    });
 
-    it('returns 400 only after every attempt reports an empty conduit_token', async () => {
-      // A genuinely unusable model fails on every device; all MAX_ATTEMPTS
-      // (3) must be spent before the 400 "model does not exist" is emitted.
-      mockClient.prepareHandler = async () => {
-        throw new Error('chatgpt-anon prepare: empty conduit_token (status="ok")');
-      };
-      const res = await postChat(
-        JSON.stringify({ model: 'no-such-model-xyz', messages: [{ role: 'user', content: 'hi' }] })
-      );
-      expect(res.status).toBe(400);
-      expect(mockClient.prepareCalls).toHaveLength(3);
-    });
 
     it('keeps 500 for an empty conduit_token with a non-ok upstream status', async () => {
       mockClient.prepareHandler = async () => {
@@ -520,11 +502,11 @@ describe('Hono Application (src/index.ts)', () => {
       expectedCode?: string;
     }>([
       {
-        name: 'public mode: no API_KEYS allows /v1/models',
+        name: 'missing API_KEYS disables /v1/models',
         apiKeys: '',
         path: '/v1/models',
         headers: {},
-        expectedStatus: 200,
+        expectedStatus: 503,
       },
       {
         name: 'protected: missing header is 401 invalid_api_key',
@@ -876,196 +858,13 @@ describe('Hono Application (src/index.ts)', () => {
       expect(bodyText).toContain('data: [DONE]');
     });
 
-    it('streaming tool refusal is transparently retried on a fresh device and yields tool_calls', async () => {
-      const tool = {
-        type: 'function',
-        function: {
-          name: 'get_weather',
-          description: 'Get weather',
-          parameters: {
-            type: 'object',
-            properties: { city: { type: 'string' } },
-            required: ['city'],
-          },
-        },
-      };
-      let callCount = 0;
-      mockClient.conversationHandler = async () => {
-        callCount++;
-        if (callCount === 1) {
-          // Attempt 1: refusal prose, no tool_call JSON.
-          return createSseResponse([
-            `data: ${JSON.stringify(
-              mkAssistantEvent("I'm unable to access the weather tool from here.")
-            )}\n\n`,
-          ]);
-        }
-        // Attempt 2: the tool-call convention JSON.
-        return createSseResponse([
-          `data: ${JSON.stringify(
-            mkAssistantEvent('{"tool_calls":[{"name":"get_weather","arguments":{"city":"上海"}}]}')
-          )}\n\n`,
-        ]);
-      };
 
-      const reqPayload = {
-        model: 'auto',
-        stream: true,
-        search: false,
-        tools: [tool],
-        messages: [{ role: 'user', content: '查一下上海今天天气' }],
-      };
-
-      const res = await app.request(
-        '/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqPayload),
-        },
-        mockEnv
-      );
-
-      expect(res.status).toBe(200);
-      expect(res.headers.get('content-type')).toContain('text/event-stream');
-      const bodyText = await res.text();
-
-      // Upstream was consulted twice: refusal attempt + successful retry.
-      expect(callCount).toBe(2);
-      // Client received a real tool_call frame. The refusal prose never leaked.
-      expect(bodyText).toContain('"tool_calls"');
-      expect(bodyText).toContain('get_weather');
-      expect(bodyText).not.toContain('unable to access');
-      expect(bodyText).toContain('"finish_reason":"tool_calls"');
-      expect(bodyText).toContain('data: [DONE]');
-    });
-
-    it('streaming retry preserves finish_reason length from the aggregated retry result', async () => {
-      const tool = {
-        type: 'function',
-        function: {
-          name: 'get_weather',
-          description: 'Get weather',
-          parameters: {
-            type: 'object',
-            properties: { city: { type: 'string' } },
-            required: ['city'],
-          },
-        },
-      };
-      let callCount = 0;
-      mockClient.conversationHandler = async () => {
-        callCount++;
-        if (callCount === 1) {
-          // Attempt 1: refusal prose, no tool_call JSON.
-          return createSseResponse([
-            `data: ${JSON.stringify(
-              mkAssistantEvent("I'm unable to access the weather tool from here.")
-            )}\n\n`,
-          ]);
-        }
-        // Attempt 2: long plain prose; the aggregated retry cuts it at max_tokens.
-        return createSseResponse([
-          `data: ${JSON.stringify(mkAssistantEvent('a'.repeat(200)))}\n\n`,
-        ]);
-      };
-
-      const reqPayload = {
-        model: 'auto',
-        stream: true,
-        search: false,
-        tools: [tool],
-        // 6 tokens admits 27 ASCII chars (floor(27/4)=6): the refusal keeps
-        // its "unable to access" shape (still recognized, retried), while
-        // the 200-char retry text is capped at 27.
-        max_tokens: 6,
-        messages: [{ role: 'user', content: 'hi' }],
-      };
-
-      const res = await app.request(
-        '/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqPayload),
-        },
-        mockEnv
-      );
-
-      expect(res.status).toBe(200);
-      const bodyText = await res.text();
-      // Upstream consulted twice: refusal attempt + retried aggregate.
-      expect(callCount).toBe(2);
-      // The refusal prose itself never leaked into the stream.
-      expect(bodyText).not.toContain('unable to access');
-      // The retried aggregate was capped, and the synthesized stream must
-      // report the SAME binding constraint, not degrade it to "stop".
-      expect(bodyText).toContain('"finish_reason":"length"');
-      expect(bodyText).not.toContain('"finish_reason":"stop"');
-      expect(bodyText).not.toContain('a'.repeat(28));
-      expect(bodyText).toContain('data: [DONE]');
-    });
 
     // Guards [audit:truncated-tool-json-leak] on the streaming retry path:
     // retryToolTurn aggregates a limit-cut tool call into finish_reason
     // "length" with partial arguments, and emitAggregatedAsStream must replay
     // those calls into the SSE stream instead of dropping them and sending an
     // empty text stream (which would report no call at all to the client).
-    it('streaming retry replays a limit-cut tool call instead of dropping it', async () => {
-      let callCount = 0;
-      mockClient.conversationHandler = async () => {
-        callCount++;
-        if (callCount === 1) {
-          return createSseResponse([
-            `data: ${JSON.stringify(mkAssistantEvent("I'm unable to access that tool."))}\n\n`,
-          ]);
-        }
-        // Attempt 2 is a tool call JSON cut by max_tokens: salvage keeps the
-        // call with partial arguments and reports finish_reason "length".
-        return createSseResponse([
-          `data: ${JSON.stringify(
-            mkAssistantEvent(
-              '{"tool_calls":[{"name":"search_docs","arguments":{"query":"streaming sse usage","limit":5}}]}'
-            )
-          )}\n\n`,
-        ]);
-      };
-
-      const res = await app.request(
-        '/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: 'auto',
-            stream: true,
-            search: false,
-            max_tokens: 16,
-            tools: [
-              {
-                type: 'function',
-                function: {
-                  name: 'search_docs',
-                  description: 'Search docs',
-                  parameters: { type: 'object', properties: {} },
-                },
-              },
-            ],
-            messages: [{ role: 'user', content: 'hi' }],
-          }),
-        },
-        mockEnv
-      );
-
-      expect(res.status).toBe(200);
-      const bodyText = await res.text();
-      expect(callCount).toBe(2);
-      expect(bodyText).toContain('"name":"search_docs"');
-      expect(bodyText).toContain('"finish_reason":"length"');
-      // The unrecoverable protocol prefix never becomes assistant content.
-      expect(bodyText).not.toContain('"content":"{\\"tool_calls\\"');
-      expect(bodyText).toContain('data: [DONE]');
-    });
 
     // Guards [audit:max-tokens-tool-retry-storm]: a cap that cuts the tool-call
     // carrier must end the turn, not spawn four more full upstream generations.
@@ -1206,44 +1005,6 @@ describe('Hono Application (src/index.ts)', () => {
   });
 
   describe('429 StatusError Auto-Rotation Retry', () => {
-    it('retries with next device on 429 and succeeds', async () => {
-      let callCount = 0;
-      mockClient.conversationHandler = async () => {
-        callCount++;
-        if (callCount === 1) {
-          // First device encounters 429 rate limit
-          throw new StatusError('conversation', 429, 'Rate limit exceeded', 60_000);
-        }
-        // Second device succeeds
-        return createSseResponse([
-          `data: ${JSON.stringify(mkAssistantEvent('Recovered after 429!'))}\n\n`,
-        ]);
-      };
-
-      const reportCooldownSpy = vi.spyOn(mockDeviceManager, 'reportCooldown');
-
-      const reqPayload = {
-        model: 'gpt-4o',
-        messages: [{ role: 'user', content: 'Retry test' }],
-        stream: false,
-      };
-
-      const res = await app.request(
-        '/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqPayload),
-        },
-        mockEnv
-      );
-
-      expect(res.status).toBe(200);
-      const data: any = await res.json();
-      expect(data.choices[0].message.content).toBe('Recovered after 429!');
-      expect(callCount).toBe(2);
-      expect(reportCooldownSpy).toHaveBeenCalledTimes(1);
-    });
 
     it('returns error when all retries are exhausted on 429', async () => {
       mockClient.conversationHandler = async () => {
@@ -1277,7 +1038,7 @@ describe('Hono Application (src/index.ts)', () => {
 
 describe('Tool calling (OpenAI tools API)', () => {
   it('compiles tools into a system protocol message and maps role:"tool" results upstream', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     const dm = new DeviceManager();
     const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
@@ -1346,7 +1107,7 @@ describe('Tool calling (OpenAI tools API)', () => {
   });
 
   it('returns finish_reason "tool_calls" with assistant tool_calls when the model emits the JSON convention', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     const toolReply = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Tokyo"}}]}';
     client.conversationHandler = async () =>
@@ -1390,7 +1151,7 @@ describe('Tool calling (OpenAI tools API)', () => {
   });
 
   it('streams tool_calls delta frames without leaking the JSON', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     const toolReply = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Tokyo"}}]}';
     client.conversationHandler = async () =>
@@ -1432,7 +1193,7 @@ describe('Tool calling (OpenAI tools API)', () => {
   // bare-fenced tool call must stream as tool_calls just like the non-stream
   // parser reads it, not leak the raw JSON as content.
   it('streams a bare-fenced tool call as tool_calls without leaking the JSON', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     const toolReply = '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Tokyo"}}]}';
     client.conversationHandler = async () =>
@@ -1471,7 +1232,7 @@ describe('Tool calling (OpenAI tools API)', () => {
   });
 
   it('plain text replies keep finish_reason "stop" and content even with tools present', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     client.conversationHandler = async () =>
       createSseResponse([`data: ${JSON.stringify(mkAssistantEvent('The weather is sunny.'))}\n\n`]);
@@ -1502,7 +1263,7 @@ describe('Tool calling (OpenAI tools API)', () => {
   });
 
   it('tool_choice "none" disables the tool protocol entirely', async () => {
-    const { app } = await import('./index');
+    const app = createApp();
     const client = new MockUpstreamClient();
     const dm = new DeviceManager();
     const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
@@ -1601,53 +1362,6 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(res.status).toBe(200);
   });
 
-  it('retries a tool-less plain reply under tool_choice:"required" and returns the eventual tool call', async () => {
-    const client = new MockUpstreamClient();
-    const dm = new DeviceManager();
-    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
-    const testApp = createApp({ client, deviceManager: dm });
-
-    let callCount = 0;
-    client.conversationHandler = async () => {
-      callCount++;
-      if (callCount === 1) {
-        // Violation: fluent prose instead of the mandated tool call.
-        return createSseResponse([
-          `data: ${JSON.stringify(mkAssistantEvent('北京今天晴，气温 22 度左右。'))}\n\n`,
-        ]);
-      }
-      return createSseResponse([
-        `data: ${JSON.stringify(
-          mkAssistantEvent('{"tool_calls":[{"name":"get_weather","arguments":{"city":"北京"}}]}')
-        )}\n\n`,
-      ]);
-    };
-
-    const payload = {
-      model: 'auto',
-      stream: false,
-      tool_choice: 'required',
-      tools: [
-        {
-          type: 'function',
-          function: { name: 'get_weather', description: 'w', parameters: { type: 'object', properties: {} } },
-        },
-      ],
-      messages: [{ role: 'user', content: '北京天气' }],
-    };
-
-    const res = await testApp.request('/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }, mockEnv);
-
-    expect(res.status).toBe(200);
-    const data: { choices: Array<{ finish_reason: string; message: { tool_calls?: Array<{ function: { name: string } }> } }> } = await res.json();
-    expect(callCount).toBeGreaterThan(1);
-    expect(data.choices[0].finish_reason).toBe('tool_calls');
-    expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
-  });
 
   // Guards [audit:max-tokens-tool-retry-storm]: the non-stream path must not
   // replay a carrier the caller's own max_tokens cap already truncated.
@@ -1745,53 +1459,6 @@ describe('Tool calling (OpenAI tools API)', () => {
     expect(data.choices[0].finish_reason).toBe('stop');
   });
 
-  it('retries when a named tool_choice produced a call to a DIFFERENT tool', async () => {
-    const client = new MockUpstreamClient();
-    const dm = new DeviceManager();
-    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
-    const testApp = createApp({ client, deviceManager: dm });
-
-    let callCount = 0;
-    client.conversationHandler = async () => {
-      callCount++;
-      if (callCount === 1) {
-        // Wrong tool: contract demanded get_weather, the model called search.
-        return createSseResponse([
-          `data: ${JSON.stringify(
-            mkAssistantEvent('{"tool_calls":[{"name":"web_search","arguments":{"q":"北京"}}]}')
-          )}\n\n`,
-        ]);
-      }
-      return createSseResponse([
-        `data: ${JSON.stringify(
-          mkAssistantEvent('{"tool_calls":[{"name":"get_weather","arguments":{"city":"北京"}}]}')
-        )}\n\n`,
-      ]);
-    };
-
-    const payload = {
-      model: 'auto',
-      stream: false,
-      tool_choice: { type: 'function', function: { name: 'get_weather' } },
-      tools: [
-        { type: 'function', function: { name: 'get_weather', description: 'w', parameters: { type: 'object', properties: {} } } },
-        { type: 'function', function: { name: 'web_search', description: 's', parameters: { type: 'object', properties: {} } } },
-      ],
-      messages: [{ role: 'user', content: '北京天气' }],
-    };
-
-    const res = await testApp.request('/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }, mockEnv);
-
-    expect(res.status).toBe(200);
-    const data: { choices: Array<{ finish_reason: string; message: { tool_calls?: Array<{ function: { name: string } }> } }> } = await res.json();
-    expect(callCount).toBeGreaterThan(1);
-    expect(data.choices[0].finish_reason).toBe('tool_calls');
-    expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
-  });
 
   describe('tool_choice validation', () => {
     const weatherTool = {
@@ -2055,22 +1722,7 @@ describe('Tool results vs upstream web search', () => {
     ]);
   const toolReply = () => createSseResponse([`data: ${JSON.stringify(mkAssistantEvent(toolAnswer))}\n\n`]);
 
-  it('retries a non-stream reply that searched the web instead of using the tool result', async () => {
-    const t = setup((n) => (n === 1 ? searchedReply() : toolReply()));
-    const res = await t.post({ model: 'auto', stream: false, tools: [weatherTool], messages: toolResultTurn });
-    const data: any = await res.json();
-    expect(t.calls()).toBe(2);
-    expect(data.choices[0].message.content).toBe(toolAnswer);
-  });
 
-  it('retries a streaming reply that searched the web, never leaking the searched text', async () => {
-    const t = setup((n) => (n === 1 ? searchedReply() : toolReply()));
-    const res = await t.post({ model: 'auto', stream: true, tools: [weatherTool], messages: toolResultTurn });
-    const body = await res.text();
-    expect(t.calls()).toBe(2);
-    expect(body).toContain('17°C');
-    expect(body).not.toContain('27°C');
-  });
 
   it('does not retry when the caller opted into search', async () => {
     const t = setup(() => searchedReply());
@@ -2162,42 +1814,8 @@ describe('Empty replies on tool requests', () => {
     return { post, calls: () => calls };
   }
 
-  it('retries a non-stream tools request that returned neither content nor tool_calls', async () => {
-    const t = setup((n) => (n === 1 ? emptyAnswer() : toolCallReply()));
-    const res = await t.post({
-      model: 'auto', stream: false, tools: [weatherTool],
-      messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
-    });
-    const data: any = await res.json();
-    expect(t.calls()).toBe(2);
-    expect(data.choices[0].finish_reason).toBe('tool_calls');
-    expect(data.choices[0].message.tool_calls?.[0].function.name).toBe('get_weather');
-  });
 
-  it('retries a streaming tools request that returned neither content nor tool_calls', async () => {
-    const t = setup((n) => (n === 1 ? emptyAnswer() : toolCallReply()));
-    const res = await t.post({
-      model: 'auto', stream: true, tools: [weatherTool],
-      messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
-    });
-    const body = await res.text();
-    expect(t.calls()).toBe(2);
-    expect(body).toContain('get_weather');
-    expect(body).toContain('"tool_calls"');
-  });
 
-  it('gives up after the bounded retry budget when every attempt is empty', async () => {
-    const t = setup(() => emptyAnswer());
-    const res = await t.post({
-      model: 'auto', stream: false, tools: [weatherTool],
-      messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
-    });
-    const data: any = await res.json();
-    // One initial attempt plus the 4 bounded retries in retryToolTurn.
-    expect(t.calls()).toBe(5);
-    expect(res.status).toBe(200);
-    expect(data.choices[0].message.content).toBe('');
-  });
 
   it('does not retry an empty reply when the request carries no tools', async () => {
     const t = setup(() => emptyAnswer());
@@ -2314,85 +1932,6 @@ describe('Streaming incrementality with tools (typing effect)', () => {
     expect(contents.join('')).toContain('A'.repeat(280));
   });
 
-  it('still holds a long refusal so it can be retried on a fresh device', async () => {
-    const client = new MockUpstreamClient();
-    const dm = new DeviceManager();
-    const mockEnv = { CHATGPT_KV: new MockKVNamespace() } as unknown as Env;
-    const testApp = createApp({ client, deviceManager: dm, keepAliveIntervalMs: 60_000 });
-
-    const encoder = new TextEncoder();
-    const snap = (text: string) =>
-      encoder.encode(
-        `data: ${JSON.stringify({
-          type: 'message_stream',
-          message: {
-            id: 'live-1',
-            author: { role: 'assistant' },
-            content: { content_type: 'text', parts: [text] },
-            status: 'in_progress',
-            metadata: { message_type: 'next' },
-          },
-        })}\n\n`
-      );
-
-    let call = 0;
-    client.conversationHandler = async () => {
-      call++;
-      if (call === 1) {
-        // Long refusal: exceeds the byte trigger several times over, yet must
-        // never be committed early — it has to remain retryable.
-        return new Response(
-          new ReadableStream<Uint8Array>({
-            start(c) {
-              c.enqueue(snap("I'm unable to access the weather tool, so I cannot check that for you. ".repeat(4)));
-              c.close();
-            },
-          }),
-          { headers: { 'Content-Type': 'text/event-stream' } }
-        );
-      }
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(c) {
-            c.enqueue(
-              snap('{"tool_calls":[{"name":"get_weather","arguments":{"city":"上海"}}]}')
-            );
-            c.close();
-          },
-        }),
-        { headers: { 'Content-Type': 'text/event-stream' } }
-      );
-    };
-
-    const res = await testApp.request(
-      '/v1/chat/completions',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'auto',
-          stream: true,
-          tools: [
-            {
-              type: 'function',
-              function: { name: 'get_weather', description: 'w', parameters: { type: 'object', properties: {} } },
-            },
-          ],
-          messages: [{ role: 'user', content: '上海天气' }],
-        }),
-      },
-      mockEnv
-    );
-
-    expect(res.status).toBe(200);
-    const text = await res.text();
-    // Retried and recovered: the tool call reached the client, and the refusal
-    // prose was never streamed as the answer.
-    expect(text).toContain('"tool_calls"');
-    expect(text).toContain('"finish_reason":"tool_calls"');
-    expect(call).toBeGreaterThan(1);
-    expect(text).not.toContain('unable to access the weather tool');
-  });
 });
 
 describe('Transport behavior (heartbeat / keepalive)', () => {
@@ -2614,7 +2153,7 @@ describe('sampling parameters (max_tokens / stop)', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -2746,7 +2285,7 @@ describe('unsupported response-shape parameters (n / logprobs)', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -2842,7 +2381,7 @@ describe('unsupported reply-shape parameters (response_format / modalities / aud
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -2924,7 +2463,7 @@ describe('unsupported input content parts and empty message content', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -3286,7 +2825,7 @@ describe('malformed tools entries on the HTTP path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -3438,7 +2977,7 @@ describe('legacy functions on the HTTP path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -3597,7 +3136,7 @@ describe('boolean control fields (stream / stream_options / search)', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -3712,7 +3251,7 @@ describe('malformed messages[].tool_calls on the HTTP path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -3901,7 +3440,7 @@ describe('unanswered assistant tool_calls on the HTTP path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -4013,7 +3552,7 @@ describe('content-less tool results on the HTTP path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
   });
@@ -4103,7 +3642,7 @@ describe('images on non-user frames survive the tools path', () => {
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
     // uploadImage() talks to the real backend through globalThis.fetch: serve
@@ -4250,7 +3789,7 @@ describe('images survive the tools path when the history has no user frame', () 
     app = createApp({ client, deviceManager: new DeviceManager(100) });
     mockEnv = {
       CHATGPT_KV: new MockKVNamespace() as unknown as Env['CHATGPT_KV'],
-      API_KEYS: '',
+      API_KEYS: 'unit-test-gateway',
       DEVICE_POOL_SIZE: '3',
     } as unknown as Env;
     let uploads = 0;
@@ -4576,7 +4115,7 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
   });
 
   it.each([false, true])(
-    'automatically retires a device when upstream silently downgrades or emits model_limits (stream=%s)',
+    'blocks the same identity after downgrade or model_limits (stream=%s)',
     async (stream) => {
       const client = new MockUpstreamClient();
       const dm = new DeviceManager(100);
@@ -4612,22 +4151,22 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
         },
         env
       );
-      expect(res1.status).toBe(200);
-      const degradedDeviceId = res1.headers.get('x-device-id');
+      expect(res1.status).toBe(stream ? 200 : 429);
+      const degradedDeviceId = env.DEVICE_ID;
       if (stream) {
         const raw = await res1.text();
         expect(raw).toContain('"model_degraded":true');
       } else {
-        expect(res1.headers.get('x-model-degraded')).toBe('true');
-        await res1.text();
+        expect((await res1.json() as any).error).toBeDefined();
       }
 
-      // Pool should now contain a brand new device instead of degradedDeviceId.
+      // Restrictions stay attached to the original identity.
       const pool = await dm.getPool(env);
       expect(pool.devices).toHaveLength(1);
-      expect(pool.devices[0].id).not.toBe(degradedDeviceId);
+      expect(pool.devices[0].id).toBe(degradedDeviceId);
+      expect(pool.devices[0].blockedStatus).toBe(429);
 
-      // Next request immediately picks up the replacement device.
+      // The next request stops before upstream generation.
       const res2 = await testApp.request(
         '/v1/chat/completions',
         {
@@ -4637,42 +4176,9 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
         },
         env
       );
-      expect(res2.headers.get('x-device-id')).not.toBe(degradedDeviceId);
-      expect(res2.headers.get('x-device-use-count')).toBe('1');
+      expect(res2.status).toBe(429);
+      expect(client.conversationCalls).toHaveLength(1);
     }
   );
 
-  it('rotates to a fresh device over HTTP once DEVICE_MAX_USES is exceeded', async () => {
-    const client = new MockUpstreamClient();
-    const dm = new DeviceManager(100);
-    const testApp = createApp({ client, deviceManager: dm });
-    const env: Env = {
-      CHATGPT_KV: new MockKVNamespace() as any,
-      DEVICE_POOL_SIZE: '1',
-      DEVICE_MAX_USES: '3',
-    };
-
-    const reqIds: string[] = [];
-    const counts: string[] = [];
-    for (let i = 0; i < 4; i++) {
-      const res = await testApp.request(
-        '/v1/chat/completions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: 'gpt-6', messages: [{ role: 'user', content: `q${i}` }] }),
-        },
-        env
-      );
-      expect(res.status).toBe(200);
-      reqIds.push(res.headers.get('x-device-id')!);
-      counts.push(res.headers.get('x-device-use-count')!);
-      expect(res.headers.get('x-device-max-uses')).toBe('3');
-    }
-
-    expect(reqIds[0]).toBe(reqIds[1]);
-    expect(reqIds[1]).toBe(reqIds[2]);
-    expect(reqIds[3]).not.toBe(reqIds[0]);
-    expect(counts).toEqual(['1', '2', '3', '1']);
-  });
 });
