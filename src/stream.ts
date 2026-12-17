@@ -1,3 +1,4 @@
+import { deferred } from './deferred';
 import { createParser } from 'eventsource-parser';
 import type {
   ChatCompletionRequest,
@@ -571,7 +572,7 @@ export async function pipeOpenAIStream(
             readTimedOut = true;
             break;
           }
-          const timeout = Promise.withResolvers<typeof READ_TIMEOUT>();
+          const timeout = deferred<typeof READ_TIMEOUT>();
           const tid = setTimeout(() => timeout.resolve(READ_TIMEOUT), remaining);
           const raced = await Promise.race([reader.read(), timeout.promise]);
           clearTimeout(tid);

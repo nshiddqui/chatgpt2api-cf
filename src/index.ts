@@ -1,3 +1,4 @@
+import { deferred } from './deferred';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
@@ -1377,13 +1378,13 @@ export function createApp(options?: AppOptions) {
         msg.includes('Empty image payload')
       ) {
         err = new StatusError('upload', 400, msg);
-          throw err;
+        throw err;
       }
       // Empty tokens fail this attempt; never rotate identity.
       if (/empty conduit_token \(status="ok"\)/.test(msg)) {
         err = new StatusError('prepare', 400, msg);
         Object.assign(err, { model });
-          throw err;
+        throw err;
       }
       throw err;
     }
@@ -1456,7 +1457,7 @@ export function createApp(options?: AppOptions) {
       return first.result;
     })();
 
-    const deadlineTimer = Promise.withResolvers<'timeout'>();
+    const deadlineTimer = deferred<'timeout'>();
     const deadlineId = setTimeout(() => deadlineTimer.resolve('timeout'), commitDeadlineMs);
     const deadline = await Promise.race([
       resultPromise.then((result) => ({ settled: true as const, result })),

@@ -1,3 +1,4 @@
+import { deferred } from './deferred';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Hono } from 'hono';
 import {
@@ -1942,7 +1943,7 @@ describe('Transport behavior (heartbeat / keepalive)', () => {
     const testApp = createApp({ client, deviceManager: dm, keepAliveIntervalMs: 10 });
 
     // Upstream sends nothing until we release it, forcing the ping timer to fire.
-    const gate = Promise.withResolvers<void>();
+    const gate = deferred<void>();
     const encoder = new TextEncoder();
     client.conversationHandler = async () => {
       const body = new ReadableStream<Uint8Array>({
@@ -1990,7 +1991,7 @@ describe('Transport behavior (heartbeat / keepalive)', () => {
     // Tiny deadline so the slow path triggers deterministically in-test.
     const testApp = createApp({ client, deviceManager: dm, nonStreamCommitDeadlineMs: 10, keepAliveIntervalMs: 10 });
 
-    const gate = Promise.withResolvers<void>();
+    const gate = deferred<void>();
     const encoder = new TextEncoder();
     client.conversationHandler = async () => {
       const body = new ReadableStream<Uint8Array>({
@@ -4039,7 +4040,7 @@ describe('Observability headers, SSE meta, device use-count eviction & silent do
       keepAliveIntervalMs: 10,
     });
     const env: Env = { CHATGPT_KV: new MockKVNamespace() as any };
-    const gate = Promise.withResolvers<void>();
+    const gate = deferred<void>();
     const encoder = new TextEncoder();
 
     client.conversationHandler = async () => {
