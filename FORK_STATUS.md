@@ -101,6 +101,30 @@ are not real generation, authentication, image, quota-reset, or Free-account
 results. Fifteen obsolete tests expecting automatic retries/rotation were replaced
 by stop-on-limit and one-attempt regression coverage; unrelated tests were retained.
 
+Linux verification on `ssh mavrilo-vps`, isolated directory
+`/tmp/mavrilo-chatgpt2api-review.aVCfUk/repo`, source revision
+`66d8d2d968f9b6ce31ee7ed78763c7e139cb8841`:
+
+| Check | Observed result |
+| --- | --- |
+| Initial Node 20 run before compatibility fix | 598 passed, 75 failed; upstream used unsupported `Promise.withResolvers` |
+| Node 20.20.2 tests after compatible deferred helper | 673 passed, 0 failed |
+| Node 20.20.2 typecheck | Passed |
+| Node 20.20.2 Wrangler build | Rejected by Wrangler's Node 22 minimum |
+| Isolated Node 24.24.0 Wrangler 4.128.0 dry-run build | Passed; 210.49 KiB bundle, 51.56 KiB gzip; no deployment |
+| Actual Free-account authentication, text, image, and continuity | Not run; not established by these tests |
+
+The build used an npm-cached Node toolchain, not a system runtime upgrade:
+
+```sh
+npx --yes --package=node@24.24.0 -c 'node node_modules/wrangler/bin/wrangler.js deploy --dry-run --outdir dist'
+```
+
+`ZERO_EXTERNAL_AI_SPEND=true`, `AI_ALLOW_PAID=false`, and
+`UPSTREAM_AUTHORIZED=false` were set during Linux checks. No production app
+directory, running service, Cloudflare deployment, provider account, or AI
+subscription was changed.
+
 ## Rollout and rollback
 
 1. Keep this branch isolated; do not connect it to Mavrilo's production router.
