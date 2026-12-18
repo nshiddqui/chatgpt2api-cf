@@ -5,7 +5,9 @@ Upstream: `6Kmfi6HP/chatgpt2api-cf`, commit
 
 This document supersedes the inherited README deployment instructions and
 capability claims. This is a code hardening change, not a successful account
-connectivity POC. No Cloudflare deployment or live provider inference was performed.
+connectivity POC. A subsequent user-authorized Cloudflare deployment publishes
+only the disabled experimental Worker; see [DEPLOYMENT.md](./DEPLOYMENT.md).
+No live provider inference was performed.
 Mavrilo production, its dashboard, and the existing native POC harnesses are unchanged.
 
 ## What changed
@@ -58,8 +60,8 @@ API integration or automatic fallback to paid providers.
 Workers KV is eventually consistent. The in-process mutex serializes reservations
 within one DeviceManager only. Multiple Worker instances or concurrent managers
 can read stale counters/restrictions, lose writes, and exceed a local ceiling.
-The tests do not establish distributed quota correctness. Do not deploy or
-enable this as a multi-customer service. Resolving this production blocker would
+The tests do not establish distributed quota correctness. Do not enable this as
+a multi-customer inference service. Resolving this production blocker would
 need an approved serialization strategy; no additional infrastructure was added.
 
 Streaming can deliver partial output before a late provider limit trailer arrives.
@@ -76,8 +78,9 @@ provided or established in this work. No upstream license grant was found at the
 pinned revision; public forking does not establish redistribution or commercial
 deployment rights. Resolve these questions before deployment.
 
-No credentials were extracted. No paid account upgrade, API credit purchase,
-production change, or provider limit probing occurred.
+No private provider credentials were extracted. No paid account upgrade, API
+credit purchase, Mavrilo production change, or provider limit probing occurred.
+Cloudflare deployment used its native OAuth device authorization flow.
 
 ## Reproduce local checks
 
@@ -92,7 +95,7 @@ npx --yes pnpm@10.34.10 build
 
 `build` runs `wrangler deploy --dry-run --outdir dist`; it bundles locally and
 does not publish a Worker. No Cloudflare or provider credentials are needed.
-Committed configuration leaves upstream disabled, omits a KV binding and
+Committed configuration exposes the Worker health URL, leaves upstream disabled, omits a KV binding and
 identity, and contains no gateway secret.
 
 Validation on Windows/Node 24: 673 unit/regression tests passed, typecheck passed,
@@ -140,4 +143,4 @@ subscription was changed.
 5. Rollback: set `UPSTREAM_AUTHORIZED=false` and remove gateway routing; keep
    stored identity and restriction state. Never roll back to the old rotation
    behavior or erase counters to restore capacity. No production rollback is
-   needed for this change because nothing was deployed.
+   needed for Mavrilo because its production services remain unchanged.

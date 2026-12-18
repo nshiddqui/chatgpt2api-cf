@@ -1,6 +1,7 @@
 # chatgpt2api-cf
 
-> Mavrilo experimental fork: **disabled by default; not deployed or live verified**.
+> Mavrilo experimental fork: **deployed with inference disabled; no live AI verification**.
+> See [deployment results](./DEPLOYMENT.md).
 > Read [FORK_STATUS.md](./FORK_STATUS.md) before using this repository. It supersedes
 > the inherited setup and capability claims below. Identity rotation, automatic
 > retries and public API access have been removed. No unlimited or account-based

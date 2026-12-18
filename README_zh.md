@@ -1,6 +1,7 @@
 # chatgpt2api-cf
 
-> Mavrilo experimental fork: disabled by default and not live verified.
+> Mavrilo experimental fork: deployed with inference disabled; no live AI verification.
+> See [deployment results](./DEPLOYMENT.md).
 > [FORK_STATUS.md](./FORK_STATUS.md) supersedes the inherited instructions below.
 > No unlimited access, signed-in account connectivity, or image generation is established.
 
